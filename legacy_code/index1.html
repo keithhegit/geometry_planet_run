@@ -1,0 +1,540 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Procedural Planet & Spherical Physics Demo</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Courier New', Courier, monospace; }
+        #canvas-container { width: 100vw; height: 100vh; display: block; }
+        #ui-layer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: white;
+            pointer-events: none;
+            background: rgba(0, 0, 0, 0.5);
+            padding: 15px;
+            border-radius: 8px;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            max-width: 300px;
+        }
+        h1 { margin: 0 0 10px 0; font-size: 18px; color: #4deeea; }
+        p { margin: 5px 0; font-size: 14px; color: #aaa; }
+        .key { color: #fff; font-weight: bold; background: #333; padding: 2px 6px; border-radius: 4px; }
+        #debug-info { margin-top: 10px; font-size: 12px; color: #0f0; white-space: pre-wrap; }
+        .error { color: #ff3333 !important; }
+    </style>
+    <!-- 引入 Three.js 和 SimplexNoise -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+                "simplex-noise": "https://esm.sh/simplex-noise@4.0.1"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <h1>程序化星球探索 (Procedural Planet)</h1>
+        <p>Demo 1-4: 网格生成 / 球体物理 / 轨道系统</p>
+        <p>控制: <span class="key">W</span><span class="key">A</span><span class="key">S</span><span class="key">D</span> 移动</p>
+        <p>动作: <span class="key">Space</span> 跳跃 | <span class="key">Shift</span> 加速</p>
+        <p>视角: 鼠标旋转 (带阻尼) | <b>滚轮缩放</b></p>
+        <div id="debug-info">正在加载资源并计算地形...</div>
+    </div>
+    <div id="canvas-container"></div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { createNoise3D } from 'simplex-noise';
+
+        // --- 配置参数 ---
+        const CONFIG = {
+            planetRadius: 100,
+            detail: 40, 
+            noiseScale: 0.015,
+            noiseStrength: 15,
+            waterLevel: 100, 
+            gravity: 150, 
+            moveSpeed: 30,
+            jumpForce: 60,
+            
+            // 视觉参数
+            defaultCamDist: 12, 
+            minCamDist: 5,      
+            maxCamDist: 450,    
+            lookAtOffset: 4.0, 
+            
+            orbitCount: 5
+        };
+
+        // --- 全局变量 ---
+        let scene, camera, renderer;
+        let planet, water, atmosphere;
+        let player, cameraTarget;
+        let noise3D;
+        
+        // 视角控制变量
+        let targetMouseX = 0, targetMouseY = 0.2; 
+        let currentMouseX = 0, currentMouseY = 0.2;
+        
+        let targetCamDist = CONFIG.defaultCamDist; 
+        let currentCamDist = CONFIG.defaultCamDist; 
+        
+        const keys = { w: false, a: false, s: false, d: false, space: false, shift: false };
+        
+        // 物理变量
+        let verticalVelocity = 0; 
+        let isGrounded = false;
+        
+        let debugInfo = document.getElementById('debug-info');
+        const raycaster = new THREE.Raycaster();
+        const clock = new THREE.Clock(); 
+
+        // 启动主程序
+        try {
+            init();
+            animate();
+        } catch (e) {
+            console.error(e);
+            debugInfo.innerHTML = "发生错误:\n" + e.message;
+            debugInfo.classList.add('error');
+        }
+
+        function init() {
+            // 1. 场景初始化
+            const container = document.getElementById('canvas-container');
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x050510);
+            scene.fog = new THREE.FogExp2(0x050510, 0.0015);
+
+            // 2. 相机
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 5000);
+            
+            // 3. 渲染器
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            container.appendChild(renderer.domElement);
+
+            // 4. 灯光
+            const ambientLight = new THREE.AmbientLight(0x404040, 1.5); 
+            scene.add(ambientLight);
+
+            const sunLight = new THREE.DirectionalLight(0xffffff, 2.5);
+            sunLight.position.set(500, 300, 500);
+            sunLight.castShadow = true;
+            sunLight.shadow.mapSize.width = 2048;
+            sunLight.shadow.mapSize.height = 2048;
+            sunLight.shadow.camera.near = 100;
+            sunLight.shadow.camera.far = 1000;
+            sunLight.shadow.bias = -0.0001;
+            const d = 300; 
+            sunLight.shadow.camera.left = -d;
+            sunLight.shadow.camera.right = d;
+            sunLight.shadow.camera.top = d;
+            sunLight.shadow.camera.bottom = -d;
+            scene.add(sunLight);
+
+            // 5. 初始化噪声
+            try {
+                noise3D = createNoise3D();
+            } catch (err) {
+                throw new Error("Simplex Noise 库加载失败，请检查网络连接。");
+            }
+
+            // 6. 生成内容
+            createProceduralPlanet();
+            createCelestialOrbits();
+            createPlayer();
+
+            // 9. 更新 UI 状态
+            debugInfo.innerText = "准备就绪! 请尝试移动。";
+
+            // 10. 事件监听
+            window.addEventListener('resize', onWindowResize);
+            document.addEventListener('keydown', (e) => onKey(e, true));
+            document.addEventListener('keyup', (e) => onKey(e, false));
+            document.addEventListener('mousemove', onMouseMove);
+            document.addEventListener('wheel', onMouseWheel, { passive: false }); 
+        }
+
+        function createProceduralPlanet() {
+            const geometry = new THREE.IcosahedronGeometry(CONFIG.planetRadius, CONFIG.detail);
+            const count = geometry.attributes.position.count;
+            geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+
+            const positions = geometry.attributes.position;
+            const colors = geometry.attributes.color;
+            const v3 = new THREE.Vector3();
+            const c3 = new THREE.Color();
+
+            // 颜色定义
+            const colorSand = new THREE.Color(0xeecfa1);
+            const colorGrass = new THREE.Color(0x22aa44);
+            const colorForest = new THREE.Color(0x006622);
+            const colorRock = new THREE.Color(0x666666);
+            const colorSnow = new THREE.Color(0xffffff);
+
+            for (let i = 0; i < count; i++) {
+                v3.fromBufferAttribute(positions, i);
+                const nVec = v3.clone().normalize();
+                
+                // 噪声计算
+                let noise = noise3D(nVec.x * CONFIG.noiseScale, nVec.y * CONFIG.noiseScale, nVec.z * CONFIG.noiseScale);
+                noise += 0.5 * noise3D(nVec.x * CONFIG.noiseScale * 2, nVec.y * CONFIG.noiseScale * 2, nVec.z * CONFIG.noiseScale * 2);
+                
+                const displacement = Math.max(0, noise * CONFIG.noiseStrength);
+                const height = CONFIG.planetRadius + displacement;
+                
+                v3.normalize().multiplyScalar(height);
+                positions.setXYZ(i, v3.x, v3.y, v3.z);
+
+                // 顶点着色
+                const altitude = height - CONFIG.planetRadius; 
+                if (height < CONFIG.waterLevel + 1) c3.copy(colorSand);
+                else if (altitude < 4) c3.copy(colorGrass);
+                else if (altitude < 10) c3.copy(colorForest);
+                else if (altitude < 18) c3.copy(colorRock);
+                else c3.copy(colorSnow);
+
+                c3.lerp(new THREE.Color(Math.random(), Math.random(), Math.random()), 0.05);
+                colors.setXYZ(i, c3.r, c3.g, c3.b);
+            }
+
+            geometry.computeVertexNormals();
+
+            const material = new THREE.MeshStandardMaterial({
+                vertexColors: true,
+                roughness: 0.8,
+                metalness: 0.1
+            });
+
+            planet = new THREE.Mesh(geometry, material);
+            planet.receiveShadow = true;
+            planet.castShadow = true;
+            scene.add(planet);
+
+            // 水面
+            const waterGeo = new THREE.IcosahedronGeometry(CONFIG.waterLevel, 30);
+            const waterMat = new THREE.MeshPhysicalMaterial({
+                color: 0x0088ff,
+                transparent: true,
+                opacity: 0.6,
+                roughness: 0.1,
+                metalness: 0.1,
+                transmission: 0.2
+            });
+            water = new THREE.Mesh(waterGeo, waterMat);
+            scene.add(water);
+
+            // 大气层
+            const atmosGeo = new THREE.IcosahedronGeometry(CONFIG.planetRadius * 1.25, 20);
+            const atmosMat = new THREE.ShaderMaterial({
+                transparent: true,
+                side: THREE.BackSide,
+                uniforms: {
+                    glowColor: { value: new THREE.Color(0x00ffff) },
+                    viewVector: { value: camera.position }
+                },
+                vertexShader: `
+                    uniform vec3 viewVector;
+                    varying float intensity;
+                    void main() {
+                        vec3 vNormal = normalize(normalMatrix * normal);
+                        vec3 vNormel = normalize(normalMatrix * viewVector);
+                        intensity = pow(0.5 - dot(vNormal, vNormel), 4.0);
+                        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                    }
+                `,
+                fragmentShader: `
+                    uniform vec3 glowColor;
+                    varying float intensity;
+                    void main() {
+                        gl_FragColor = vec4(glowColor, intensity);
+                    }
+                `
+            });
+            atmosphere = new THREE.Mesh(atmosGeo, atmosMat);
+            scene.add(atmosphere);
+
+            // 植被
+            createVegetation(positions, count);
+        }
+
+        function createVegetation(positions, count) {
+            const treeCount = 1500; 
+            const treeGeo = new THREE.ConeGeometry(0.5, 2, 5);
+            treeGeo.translate(0, 1, 0);
+            const treeMat = new THREE.MeshStandardMaterial({ color: 0x228833 });
+            const trees = new THREE.InstancedMesh(treeGeo, treeMat, treeCount);
+            
+            const dummy = new THREE.Object3D();
+            const _position = new THREE.Vector3();
+            const _normal = new THREE.Vector3();
+            const _up = new THREE.Vector3(0, 1, 0);
+
+            let added = 0;
+            for (let i = 0; i < count; i += 8) { 
+                if (added >= treeCount) break;
+
+                _position.fromBufferAttribute(positions, i);
+                const dist = _position.length();
+
+                if (dist > CONFIG.waterLevel + 0.5 && dist < CONFIG.planetRadius + 15) {
+                    if (Math.random() > 0.92) {
+                        dummy.position.copy(_position);
+                        _normal.copy(_position).normalize();
+                        const quaternion = new THREE.Quaternion().setFromUnitVectors(_up, _normal);
+                        dummy.setRotationFromQuaternion(quaternion);
+                        const s = 1 + Math.random() * 1.5;
+                        dummy.scale.set(s, s, s);
+                        dummy.updateMatrix();
+                        trees.setMatrixAt(added++, dummy.matrix);
+                    }
+                }
+            }
+            trees.receiveShadow = true;
+            trees.castShadow = true;
+            scene.add(trees);
+        }
+
+        function createCelestialOrbits() {
+            const AU_SCALE = 300; 
+
+            for (let n = -1; n < CONFIG.orbitCount; n++) {
+                let distanceAU;
+                if (n === -1) distanceAU = 0.4;
+                else distanceAU = 0.4 + 0.3 * Math.pow(2, n);
+                
+                const radius = distanceAU * AU_SCALE + CONFIG.planetRadius;
+                
+                const orbitGeo = new THREE.RingGeometry(radius, radius + 0.5, 64);
+                const orbitMat = new THREE.MeshBasicMaterial({ 
+                    color: 0x4deeea, 
+                    side: THREE.DoubleSide,
+                    transparent: true,
+                    opacity: 0.3
+                });
+                const orbit = new THREE.Mesh(orbitGeo, orbitMat);
+                orbit.rotation.x = Math.PI / 2;
+                orbit.rotation.x += (Math.random() - 0.5) * 0.2;
+                orbit.rotation.y += (Math.random() - 0.5) * 0.2;
+                scene.add(orbit);
+
+                const divisions = 36;
+                const tickGeo = new THREE.BufferGeometry();
+                const tickPositions = [];
+                for (let i = 0; i < divisions; i++) {
+                    const angle = (i / divisions) * Math.PI * 2;
+                    const x = Math.cos(angle) * radius;
+                    const z = Math.sin(angle) * radius;
+                    
+                    const vec = new THREE.Vector3(x, 0, z);
+                    const dir = vec.clone().normalize();
+                    const p1 = vec.clone();
+                    const p2 = vec.clone().add(dir.multiplyScalar(10));
+                    tickPositions.push(p1.x, p1.y, p1.z, p2.x, p2.y, p2.z);
+                }
+                tickGeo.setAttribute('position', new THREE.Float32BufferAttribute(tickPositions, 3));
+                const tickLine = new THREE.LineSegments(tickGeo, new THREE.LineBasicMaterial({ color: 0x4deeea, opacity: 0.5, transparent: true }));
+                orbit.add(tickLine);
+                tickLine.rotation.x = -Math.PI / 2; 
+
+                const planetGeo = new THREE.SphereGeometry(10 + Math.random() * 20, 16, 16);
+                const planetMat = new THREE.MeshStandardMaterial({ color: Math.random() * 0xffffff });
+                const pMesh = new THREE.Mesh(planetGeo, planetMat);
+                
+                const theta = Math.random() * Math.PI * 2;
+                pMesh.position.set(Math.cos(theta) * radius, 0, Math.sin(theta) * radius);
+                orbit.add(pMesh);
+                pMesh.rotation.x = -Math.PI / 2;
+            }
+        }
+
+        function createPlayer() {
+            const geometry = new THREE.CapsuleGeometry(1, 2, 4, 8);
+            const material = new THREE.MeshStandardMaterial({ color: 0xff0000 });
+            player = new THREE.Mesh(geometry, material);
+            player.position.set(0, CONFIG.planetRadius + 50, 0);
+            scene.add(player);
+            cameraTarget = new THREE.Object3D();
+            player.add(cameraTarget);
+            cameraTarget.position.set(0, 3, 0);
+        }
+
+        function onKey(event, pressed) {
+            const key = event.key.toLowerCase();
+            if (keys.hasOwnProperty(key)) keys[key] = pressed;
+            if (event.code === 'Space') keys.space = pressed;
+            if (event.key === 'Shift') keys.shift = pressed;
+        }
+
+        function onMouseMove(event) {
+            targetMouseX -= event.movementX * 0.0015;
+            targetMouseY -= event.movementY * 0.0015;
+            targetMouseY = Math.max(-1.2, Math.min(1.2, targetMouseY));
+        }
+
+        function onMouseWheel(event) {
+            event.preventDefault();
+            const delta = event.deltaY * 0.1;
+            targetCamDist += delta;
+            targetCamDist = Math.max(CONFIG.minCamDist, Math.min(CONFIG.maxCamDist, targetCamDist));
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const dt = Math.min(clock.getDelta(), 0.1);
+            if (player && planet) {
+                updatePlayerPhysics(dt);
+                updateCamera();
+            }
+            if (atmosphere) {
+                atmosphere.material.uniforms.viewVector.value = camera.position;
+            }
+            renderer.render(scene, camera);
+        }
+
+        function updatePlayerPhysics(dt) {
+            const playerPos = player.position.clone();
+            const planetCenter = new THREE.Vector3(0, 0, 0);
+            const upVec = playerPos.clone().sub(planetCenter).normalize();
+            
+            // 1. 水平移动
+            const speed = keys.shift ? CONFIG.moveSpeed * 2 : CONFIG.moveSpeed;
+            const moveDir = new THREE.Vector3(0, 0, 0);
+            if (keys.w) moveDir.z -= 1;
+            if (keys.s) moveDir.z += 1;
+            if (keys.a) moveDir.x -= 1;
+            if (keys.d) moveDir.x += 1;
+
+            const camLocalPos = camera.position.clone().sub(player.position).normalize();
+            const camForwardProj = camLocalPos.projectOnPlane(upVec).normalize().negate(); 
+            const camRightProj = new THREE.Vector3().crossVectors(upVec, camForwardProj).normalize();
+
+            const intendedMove = new THREE.Vector3()
+                .addScaledVector(camForwardProj, -moveDir.z)
+                .addScaledVector(camRightProj, moveDir.x);   
+            
+            if (intendedMove.lengthSq() > 0) {
+                intendedMove.normalize();
+                player.position.add(intendedMove.multiplyScalar(speed * dt));
+            }
+
+            // 2. 垂直/重力
+            verticalVelocity -= CONFIG.gravity * dt;
+            player.position.add(upVec.clone().multiplyScalar(verticalVelocity * dt));
+
+            // 3. 卫星射线检测
+            const highAltitude = CONFIG.planetRadius + 100;
+            const rayOrigin = upVec.clone().multiplyScalar(highAltitude);
+            const rayDir = upVec.clone().negate();
+            
+            raycaster.set(rayOrigin, rayDir);
+            
+            const intersects = raycaster.intersectObject(planet);
+
+            if (intersects.length > 0) {
+                const groundPoint = intersects[0].point;
+                const groundRadius = groundPoint.length();
+                const playerRadius = player.position.length();
+                const playerHeight = 1; 
+
+                const targetPlayerRadius = groundRadius + playerHeight;
+
+                if (playerRadius <= targetPlayerRadius) {
+                    if (verticalVelocity < 0) verticalVelocity = 0;
+                    isGrounded = true;
+                    
+                    if (targetPlayerRadius - playerRadius > 0.5) {
+                        player.position.setLength(targetPlayerRadius);
+                    } else {
+                        const smoothed = THREE.MathUtils.lerp(playerRadius, targetPlayerRadius, 0.2);
+                        player.position.setLength(smoothed);
+                    }
+
+                    if (keys.space) {
+                        verticalVelocity = CONFIG.jumpForce;
+                        isGrounded = false;
+                        player.position.add(upVec.clone().multiplyScalar(0.5));
+                    }
+                } else {
+                    isGrounded = false;
+                }
+            } else {
+                isGrounded = false;
+            }
+
+            // 4. 对齐玩家朝向到法线
+            const targetQuaternion = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), upVec);
+            player.quaternion.slerp(targetQuaternion, 0.1);
+            
+            debugInfo.innerText = `高度: ${(player.position.length() - CONFIG.planetRadius).toFixed(1)} \n视角距离: ${currentCamDist.toFixed(1)}`;
+        }
+
+        function updateCamera() {
+            const dampingFactor = 0.08; 
+            currentMouseX = THREE.MathUtils.lerp(currentMouseX, targetMouseX, dampingFactor);
+            currentMouseY = THREE.MathUtils.lerp(currentMouseY, targetMouseY, dampingFactor);
+            
+            currentCamDist = THREE.MathUtils.lerp(currentCamDist, targetCamDist, 0.1);
+
+            const playerPos = player.position;
+            const planetCenter = new THREE.Vector3(0,0,0);
+            const upVec = playerPos.clone().sub(planetCenter).normalize();
+
+            camera.up.copy(upVec);
+
+            // [重构] 修复旋转 Bug：
+            // 不再使用不稳定的世界坐标投影，而是建立局部球坐标系
+            // 假设玩家是 (0,0,0)，头顶是 (0,1,0)
+            const radius = currentCamDist;
+            
+            // 1. 计算局部偏移 (Local Space)
+            // 先旋转 Pitch (X轴), 再旋转 Yaw (Y轴)
+            // 初始在玩家后方 (0, 0, radius)
+            const localOffset = new THREE.Vector3(0, 0, radius);
+            
+            // 应用 Pitch (俯仰)
+            localOffset.applyAxisAngle(new THREE.Vector3(1, 0, 0), currentMouseY);
+            // 应用 Yaw (左右旋转)
+            localOffset.applyAxisAngle(new THREE.Vector3(0, 1, 0), currentMouseX * Math.PI * 2);
+
+            // 2. 将局部偏移转换到世界空间 (World Space)
+            // 我们需要一个四元数，将局部 (0,1,0) 对齐到世界 upVec
+            const alignQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), upVec);
+            
+            // 应用对齐
+            localOffset.applyQuaternion(alignQuat);
+            
+            // 3. 计算最终相机位置
+            const finalCamPos = playerPos.clone().add(localOffset);
+
+            // [新增] 防穿模检测：确保相机不低于地表
+            // 地表判定 = 星球半径 + 稍微一点余量 (例如 2.0)
+            const distToCenter = finalCamPos.length();
+            const minHeight = CONFIG.planetRadius + 2.0; 
+            
+            if (distToCenter < minHeight) {
+                finalCamPos.setLength(minHeight);
+            }
+
+            camera.position.lerp(finalCamPos, 0.15); 
+            
+            camera.lookAt(player.position.clone().add(upVec.multiplyScalar(CONFIG.lookAtOffset)));
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+</html>

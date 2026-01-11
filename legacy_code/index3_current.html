@@ -1,0 +1,923 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Procedural Planet & Spherical Physics Demo</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Courier New', Courier, monospace; }
+        #canvas-container { width: 100vw; height: 100vh; display: block; }
+        #ui-layer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: white;
+            pointer-events: none;
+            background: rgba(0, 0, 0, 0.6); /* 加深背景增加对比度 */
+            padding: 15px;
+            border-radius: 8px;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            max-width: 300px;
+            line-height: 1.6;
+        }
+        h1 { margin: 0 0 10px 0; font-size: 18px; color: #4deeea; }
+        p { margin: 5px 0; font-size: 14px; color: #aaa; }
+        .key { color: #fff; font-weight: bold; background: #333; padding: 2px 6px; border-radius: 4px; }
+        #debug-info { margin-top: 10px; font-size: 13px; color: #eee; white-space: pre-wrap; }
+        
+        /* [新增] HUD 样式 */
+        .hud-value { font-weight: bold; }
+        .danger { color: #ff3333; text-shadow: 0 0 5px rgba(255, 0, 0, 0.5); }
+        .safe { color: #4deeea; }
+        
+        .loading { color: #ffcc00; animation: blink 1s infinite; }
+        @keyframes blink { 50% { opacity: 0.5; } }
+
+        #game-over-screen {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(50, 0, 0, 0.8);
+            display: none;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            color: #ff3333;
+            z-index: 999;
+        }
+        #game-over-screen h2 { font-size: 48px; text-shadow: 0 0 10px #000; margin-bottom: 20px; }
+        #restart-btn {
+            padding: 15px 30px;
+            font-size: 24px;
+            background: #fff;
+            color: #000;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            font-family: 'Courier New', Courier, monospace;
+            font-weight: bold;
+        }
+        #restart-btn:hover { background: #ccc; }
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+                "simplex-noise": "https://esm.sh/simplex-noise@4.0.1"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <h1>程序化星球探索 (Procedural Planet)</h1>
+        <p>Demo 5.5: 巨型怪物版</p>
+        <p>目标: <b>躲避 9 只巨型怪物的追杀!</b></p>
+        <p>控制: <span class="key">W</span><span class="key">A</span><span class="key">S</span><span class="key">D</span> 移动</p>
+        <p>动作: <span class="key">Space</span> 跳跃 | <span class="key">Shift</span> 加速</p>
+        <p>视角: 鼠标旋转 | 滚轮缩放</p>
+        <div id="debug-info" class="loading">正在初始化战术面板...</div>
+    </div>
+
+    <div id="game-over-screen">
+        <h2>你已经死了</h2>
+        <button id="restart-btn" onclick="location.reload()">重新开始</button>
+    </div>
+
+    <div id="canvas-container"></div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { createNoise3D } from 'simplex-noise';
+
+        const CONFIG = {
+            planetRadius: 100,
+            detail: 60, 
+            noiseScale: 0.015,
+            noiseStrength: 15,
+            waterLevel: 100, 
+            gravity: 150, 
+            moveSpeed: 30, 
+            jumpForce: 60,
+            defaultCamDist: 12, 
+            minCamDist: 5,      
+            maxCamDist: 450,    
+            lookAtOffset: 4.0, 
+            playerHeightOffset: 0.05, 
+            orbitCount: 5,
+            volcanoCount: 2,
+            plateauThreshold: 12,
+            canyonCenter: new THREE.Vector3(1, 0.5, 0).normalize(), 
+            enemyCountPerType: 3, 
+            enemySpeed: 10,       
+            enemyAggroRadius: 35, 
+            enemyDeaggroRadius: 45, 
+            enemyWanderRadius: 15, 
+            collisionDist: 2.0    
+        };
+
+        let scene, camera, renderer;
+        let planet, water, atmosphere;
+        let player, cameraTarget;
+        let mixer; 
+        let actions = {}; 
+        let activeAction; 
+        let noise3D;
+        
+        let enemies = []; 
+        let isGameOver = false;
+
+        let targetMouseX = 0, targetMouseY = 0.3; 
+        let currentMouseX = 0, currentMouseY = 0.3;
+        let targetCamDist = CONFIG.defaultCamDist; 
+        let currentCamDist = CONFIG.defaultCamDist; 
+        
+        const keys = { w: false, a: false, s: false, d: false, space: false, shift: false };
+        let verticalVelocity = 0; 
+        let isGrounded = false;
+        
+        let cameraRefQuat = new THREE.Quaternion();
+
+        // [新增] 用于视野检测的变量
+        const frustum = new THREE.Frustum();
+        const projScreenMatrix = new THREE.Matrix4();
+
+        let debugInfo = document.getElementById('debug-info');
+        const raycaster = new THREE.Raycaster();
+        const clock = new THREE.Clock(); 
+
+        try {
+            init();
+            animate();
+        } catch (e) {
+            console.error(e);
+            debugInfo.innerHTML = "发生错误:\n" + e.message;
+            debugInfo.classList.add('error');
+        }
+
+        function init() {
+            const container = document.getElementById('canvas-container');
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x050510);
+            scene.fog = new THREE.FogExp2(0x050510, 0.0015);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 5000);
+            
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            container.appendChild(renderer.domElement);
+
+            const ambientLight = new THREE.AmbientLight(0x404040, 1.5); 
+            scene.add(ambientLight);
+
+            const sunLight = new THREE.DirectionalLight(0xffffff, 2.5);
+            sunLight.position.set(500, 300, 500);
+            sunLight.castShadow = true;
+            sunLight.shadow.mapSize.width = 2048;
+            sunLight.shadow.mapSize.height = 2048;
+            sunLight.shadow.camera.near = 100;
+            sunLight.shadow.camera.far = 1000;
+            sunLight.shadow.bias = -0.0001;
+            const d = 300; 
+            sunLight.shadow.camera.left = -d;
+            sunLight.shadow.camera.right = d;
+            sunLight.shadow.camera.top = d;
+            sunLight.shadow.camera.bottom = -d;
+            scene.add(sunLight);
+
+            try {
+                noise3D = createNoise3D();
+            } catch (err) {
+                throw new Error("Simplex Noise 库加载失败，请检查网络连接。");
+            }
+
+            const surfaceData = createProceduralPlanet(); 
+            createCelestialOrbits();
+            createWonders(surfaceData.positions, surfaceData.count); 
+            
+            loadPlayerModel();
+            loadEnemies();
+
+            window.addEventListener('resize', onWindowResize);
+            document.addEventListener('keydown', (e) => onKey(e, true));
+            document.addEventListener('keyup', (e) => onKey(e, false));
+            document.addEventListener('mousemove', onMouseMove);
+            document.addEventListener('wheel', onMouseWheel, { passive: false }); 
+        }
+
+        function loadEnemies() {
+            const manager = new THREE.LoadingManager();
+            const correctTextureUrl = 'https://glb.keithhe.com/GLB/graveyard/colormap.png';
+            
+            manager.setURLModifier((url) => {
+                if (url.includes('Textures/colormap.png') || url.endsWith('colormap.png')) {
+                    return correctTextureUrl;
+                }
+                return url;
+            });
+
+            const loader = new GLTFLoader(manager);
+            const textureLoader = new THREE.TextureLoader();
+            const enemyTex = textureLoader.load(correctTextureUrl);
+            enemyTex.flipY = false;
+            enemyTex.colorSpace = THREE.SRGBColorSpace;
+
+            // [修改] 将 enemyTypes 中的 scale 从 1.5 改为 3.0，实现体积放大一倍
+            // Ghost 的 heightOffset 从 1.0 改为 2.0，保持悬浮比例
+            const enemyTypes = [
+                { name: 'Ghost', url: 'https://glb.keithhe.com/GLB/graveyard/character-ghost.glb', scale: 3.0, heightOffset: 2.0 },
+                { name: 'Skeleton', url: 'https://glb.keithhe.com/GLB/graveyard/character-skeleton.glb', scale: 3.0, heightOffset: 0.0 },
+                { name: 'Zombie', url: 'https://glb.keithhe.com/GLB/graveyard/character-zombie.glb', scale: 3.0, heightOffset: 0.0 }
+            ];
+
+            let loadedCount = 0;
+
+            enemyTypes.forEach(type => {
+                loader.load(type.url, (gltf) => {
+                    const modelTemplate = gltf.scene;
+                    const animations = gltf.animations;
+
+                    modelTemplate.traverse(c => {
+                        if(c.isMesh) {
+                            c.castShadow = true;
+                            c.receiveShadow = true;
+                            if(c.material) {
+                                c.material.map = enemyTex;
+                                c.material.color.setHex(0xffffff);
+                                c.material.needsUpdate = true;
+                            }
+                        }
+                    });
+
+                    for(let i=0; i<CONFIG.enemyCountPerType; i++) {
+                        spawnEnemyInstance(modelTemplate, animations, type);
+                    }
+
+                    loadedCount++;
+                    if(loadedCount === 3) {
+                        debugInfo.classList.remove('loading');
+                        // 初始化HUD
+                        updateHUD();
+                    }
+                });
+            });
+        }
+
+        function spawnEnemyInstance(template, animations, typeConfig) {
+            const enemyMesh = template.clone();
+            enemyMesh.scale.set(typeConfig.scale, typeConfig.scale, typeConfig.scale);
+            
+            let validPos = false;
+            let pos = new THREE.Vector3();
+            let norm = new THREE.Vector3();
+
+            while(!validPos) {
+                const u = Math.random();
+                const v = Math.random();
+                const theta = 2 * Math.PI * u;
+                const phi = Math.acos(2 * v - 1);
+                pos.setFromSphericalCoords(CONFIG.planetRadius + 50, phi, theta);
+                norm.copy(pos).normalize();
+
+                raycaster.set(pos, norm.clone().negate());
+                const intersects = raycaster.intersectObject(planet);
+                if(intersects.length > 0) {
+                    const hit = intersects[0];
+                    if(hit.point.length() > CONFIG.planetRadius + 2) {
+                        pos.copy(hit.point);
+                        validPos = true;
+                    }
+                }
+            }
+
+            enemyMesh.position.copy(pos);
+            scene.add(enemyMesh);
+
+            const mixer = new THREE.AnimationMixer(enemyMesh);
+            let runClip = animations.find(c => c.name.toLowerCase().includes('run')) || 
+                          animations.find(c => c.name.toLowerCase().includes('walk')) || 
+                          animations[0];
+            
+            let action = null;
+            if(runClip) {
+                action = mixer.clipAction(runClip);
+                action.play();
+                action.timeScale = 0.5;
+            }
+
+            enemies.push({
+                mesh: enemyMesh,
+                mixer: mixer,
+                action: action, 
+                speed: CONFIG.enemySpeed, 
+                heightOffset: typeConfig.heightOffset,
+                name: typeConfig.name,
+                spawnPos: pos.clone(), 
+                state: 'idle',         
+                wanderTarget: null,    
+                waitTime: 0            
+            });
+        }
+
+        function loadPlayerModel() {
+            const manager = new THREE.LoadingManager();
+            const correctTextureUrl = 'https://glb.keithhe.com/GLB/dungeon_low/colormap.png';
+            manager.setURLModifier((url) => {
+                if (url.includes('Textures/colormap.png') || url.endsWith('colormap.png')) return correctTextureUrl;
+                return url;
+            });
+
+            const loader = new GLTFLoader(manager);
+            const modelUrl = 'https://glb.keithhe.com/GLB/dungeon_low/character-orc.glb';
+            
+            loader.load(modelUrl, (gltf) => {
+                player = gltf.scene;
+                player.scale.set(1.5, 1.5, 1.5); 
+                player.traverse((child) => {
+                    if (child.isMesh) {
+                        child.castShadow = true;
+                        child.receiveShadow = true;
+                        if (child.material) {
+                            child.material.color.setHex(0xffffff);
+                            child.material.map && (child.material.map.colorSpace = THREE.SRGBColorSpace);
+                        }
+                    }
+                });
+                player.position.set(0, CONFIG.planetRadius + 50, 0);
+                scene.add(player);
+                cameraTarget = new THREE.Object3D();
+                player.add(cameraTarget);
+                cameraTarget.position.set(0, 2.5, 0); 
+                mixer = new THREE.AnimationMixer(player);
+                const clips = gltf.animations;
+                let idleClip = clips.find(c => c.name.toLowerCase().includes('idle')) || clips[0];
+                let runClip = clips.find(c => c.name.toLowerCase().includes('run') || c.name.toLowerCase().includes('walk')) || clips[1];
+                if (idleClip) {
+                    actions['Idle'] = mixer.clipAction(idleClip);
+                    actions['Idle'].play();
+                    activeAction = actions['Idle'];
+                }
+                if (runClip) actions['Run'] = mixer.clipAction(runClip);
+            });
+        }
+
+        function createProceduralPlanet() {
+            // ... (Terrain Generation - Kept the same)
+            const volcanoes = [];
+            for(let k = 0; k < CONFIG.volcanoCount; k++) {
+                volcanoes.push(new THREE.Vector3(Math.random()-0.5, Math.random()-0.5, Math.random()-0.5).normalize().multiplyScalar(CONFIG.planetRadius));
+            }
+            const geometry = new THREE.IcosahedronGeometry(CONFIG.planetRadius, CONFIG.detail);
+            const count = geometry.attributes.position.count;
+            geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+            const positions = geometry.attributes.position;
+            const colors = geometry.attributes.color;
+            const v3 = new THREE.Vector3();
+            const c3 = new THREE.Color();
+            const colorDeepSea = new THREE.Color(0x001133);
+            const colorSand = new THREE.Color(0xeecfa1);
+            const colorGrass = new THREE.Color(0x22aa44);
+            const colorForest = new THREE.Color(0x006622);
+            const colorRock = new THREE.Color(0x555555);
+            const colorSnow = new THREE.Color(0xffffff);
+            const colorLava = new THREE.Color(0xff3300);
+            const colorVolcanoRock = new THREE.Color(0x222222);
+            const colorCanyon = new THREE.Color(0x8B4513);
+
+            for (let i = 0; i < count; i++) {
+                v3.fromBufferAttribute(positions, i);
+                const originalDir = v3.clone().normalize();
+                let noise = noise3D(originalDir.x * CONFIG.noiseScale, originalDir.y * CONFIG.noiseScale, originalDir.z * CONFIG.noiseScale);
+                noise += 0.5 * noise3D(originalDir.x * CONFIG.noiseScale * 2, originalDir.y * CONFIG.noiseScale * 2, originalDir.z * CONFIG.noiseScale * 2);
+                let displacement = Math.max(-5, noise * CONFIG.noiseStrength);
+                if (displacement > CONFIG.plateauThreshold) {
+                    const excess = displacement - CONFIG.plateauThreshold;
+                    displacement = CONFIG.plateauThreshold + Math.log(excess + 1) * 2; 
+                }
+                let isCanyon = false;
+                const distToCanyonCenter = v3.distanceTo(CONFIG.canyonCenter.clone().multiplyScalar(CONFIG.planetRadius));
+                if (distToCanyonCenter < 40) {
+                    const ridge = Math.abs(noise3D(originalDir.x*0.05, originalDir.y*0.05, originalDir.z*0.05));
+                    if (ridge < 0.1 && distToCanyonCenter < 30) {
+                        const depth = (0.1 - ridge) * 300; 
+                        displacement -= depth;
+                        isCanyon = true;
+                    }
+                }
+                let volcanoMod = 0;
+                let isCrater = false;
+                let isVolcanoSlope = false;
+                for (let vCenter of volcanoes) {
+                    const dist = v3.distanceTo(vCenter);
+                    if (dist < 25) {
+                        isVolcanoSlope = true;
+                        const mountShape = 30 * Math.exp(-0.02 * dist * dist);
+                        const craterShape = 24 * Math.exp(-0.15 * dist * dist);
+                        volcanoMod += (mountShape - craterShape);
+                        if (dist < 4) isCrater = true;
+                    }
+                }
+                displacement += volcanoMod;
+                const height = CONFIG.planetRadius + displacement;
+                v3.copy(originalDir).multiplyScalar(height);
+                positions.setXYZ(i, v3.x, v3.y, v3.z);
+                const altitude = displacement;
+                if (isCrater) c3.copy(colorLava).multiplyScalar(1.5);
+                else if (isCanyon) c3.copy(colorCanyon).multiplyScalar(0.8);
+                else if (isVolcanoSlope && altitude > 10) c3.copy(colorVolcanoRock);
+                else {
+                    if (height < CONFIG.waterLevel - 2) c3.copy(colorDeepSea);
+                    else if (height < CONFIG.waterLevel + 1) c3.copy(colorSand);
+                    else if (altitude < 5) c3.copy(colorGrass);
+                    else if (altitude < 12) c3.copy(colorForest);
+                    else if (altitude < 22) c3.copy(colorRock);
+                    else c3.copy(colorSnow);
+                }
+                c3.lerp(new THREE.Color(Math.random(), Math.random(), Math.random()), 0.05);
+                colors.setXYZ(i, c3.r, c3.g, c3.b);
+            }
+            geometry.computeVertexNormals();
+            const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, metalness: 0.1, flatShading: true });
+            planet = new THREE.Mesh(geometry, material);
+            planet.receiveShadow = true;
+            planet.castShadow = true;
+            scene.add(planet);
+            const waterGeo = new THREE.IcosahedronGeometry(CONFIG.waterLevel, 30);
+            const waterMat = new THREE.MeshPhysicalMaterial({ color: 0x0088ff, transparent: true, opacity: 0.6, roughness: 0.1, metalness: 0.1, transmission: 0.2 });
+            water = new THREE.Mesh(waterGeo, waterMat);
+            scene.add(water);
+            const atmosGeo = new THREE.IcosahedronGeometry(CONFIG.planetRadius * 1.25, 20);
+            const atmosMat = new THREE.ShaderMaterial({ transparent: true, side: THREE.BackSide, uniforms: { glowColor: { value: new THREE.Color(0x00ffff) }, viewVector: { value: camera.position } }, vertexShader: `uniform vec3 viewVector; varying float intensity; void main() { vec3 vNormal = normalize(normalMatrix * normal); vec3 vNormel = normalize(normalMatrix * viewVector); intensity = pow(0.5 - dot(vNormal, vNormel), 4.0); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`, fragmentShader: `uniform vec3 glowColor; varying float intensity; void main() { gl_FragColor = vec4(glowColor, intensity); }` });
+            atmosphere = new THREE.Mesh(atmosGeo, atmosMat);
+            scene.add(atmosphere);
+            createVegetation(positions, count);
+            return { positions, count };
+        }
+
+        function createWonders(positions, count) {
+            function findLandPosition() {
+                let attempts = 0;
+                while(attempts < 100) {
+                    const idx = Math.floor(Math.random() * count);
+                    const v = new THREE.Vector3().fromBufferAttribute(positions, idx);
+                    if (v.length() > CONFIG.planetRadius + 2 && v.length() < CONFIG.planetRadius + 15) {
+                        return { pos: v, normal: v.clone().normalize() };
+                    }
+                    attempts++;
+                }
+                return { pos: new THREE.Vector3(0, CONFIG.planetRadius, 0), normal: new THREE.Vector3(0,1,0) };
+            }
+            function placeObject(obj, data, scale = 1) {
+                obj.position.copy(data.pos);
+                obj.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), data.normal);
+                obj.scale.set(scale, scale, scale); 
+                scene.add(obj);
+            }
+            // 1. Pyramid
+            const pyramid = new THREE.Mesh(new THREE.ConeGeometry(4, 6, 4), new THREE.MeshStandardMaterial({ color: 0xFFD700, roughness: 0.4 }));
+            placeObject(pyramid, findLandPosition(), 2.0); 
+            // 2. Stonehenge
+            const stoneGroup = new THREE.Group();
+            const stoneMat = new THREE.MeshStandardMaterial({ color: 0x888888 });
+            for(let i=0; i<8; i++) {
+                const angle = (i/8) * Math.PI * 2;
+                const stone = new THREE.Mesh(new THREE.BoxGeometry(1, 3, 1), stoneMat);
+                stone.position.set(Math.cos(angle)*3, 1.5, Math.sin(angle)*3);
+                stoneGroup.add(stone);
+                const topStone = new THREE.Mesh(new THREE.BoxGeometry(2.5, 0.8, 1), stoneMat);
+                topStone.position.set(Math.cos(angle)*3, 3, Math.sin(angle)*3);
+                topStone.lookAt(0, 3, 0);
+                stoneGroup.add(topStone);
+            }
+            placeObject(stoneGroup, findLandPosition(), 2.0); 
+            // 3. Colosseum
+            const colGroup = new THREE.Group();
+            const wall = new THREE.Mesh(new THREE.CylinderGeometry(5, 5, 3, 16, 1, true), new THREE.MeshStandardMaterial({ color: 0xD2B48C, side: THREE.DoubleSide }));
+            wall.position.y = 1.5;
+            colGroup.add(wall);
+            placeObject(colGroup, findLandPosition(), 2.0); 
+            // 4. Mayan Pyramid
+            const mayaGroup = new THREE.Group();
+            const mayaMat = new THREE.MeshStandardMaterial({ color: 0x777777 });
+            for(let i=0; i<4; i++) {
+                const box = new THREE.Mesh(new THREE.BoxGeometry((5-i)*2, 1, (5-i)*2), mayaMat);
+                box.position.y = i + 0.5;
+                mayaGroup.add(box);
+            }
+            const topTemple = new THREE.Mesh(new THREE.BoxGeometry(2, 1, 2), mayaMat);
+            topTemple.position.y = 4.5;
+            mayaGroup.add(topTemple);
+            placeObject(mayaGroup, findLandPosition(), 1.0);
+            // 5. Greek Temple
+            const greekGroup = new THREE.Group();
+            const marbleMat = new THREE.MeshStandardMaterial({ color: 0xffffff });
+            const base = new THREE.Mesh(new THREE.BoxGeometry(6, 0.5, 8), marbleMat);
+            base.position.y = 0.25;
+            greekGroup.add(base);
+            for(let x=-2.5; x<=2.5; x+=1.25) {
+                for(let z=-3.5; z<=3.5; z+=1.25) {
+                    if (x > -2 && x < 2 && z > -3 && z < 3) continue; 
+                    const col = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 3), marbleMat);
+                    col.position.set(x, 1.75, z);
+                    greekGroup.add(col);
+                }
+            }
+            const roof = new THREE.Mesh(new THREE.ConeGeometry(5, 2, 4), marbleMat);
+            roof.position.y = 4;
+            roof.rotation.y = Math.PI/4;
+            roof.scale.z = 0.6; 
+            greekGroup.add(roof);
+            placeObject(greekGroup, findLandPosition(), 1.0);
+            // 6. Taj Mahal
+            const tajGroup = new THREE.Group();
+            const tajMat = new THREE.MeshStandardMaterial({ color: 0xffffee });
+            const mainBody = new THREE.Mesh(new THREE.BoxGeometry(4, 3, 4), tajMat);
+            mainBody.position.y = 1.5;
+            tajGroup.add(mainBody);
+            const dome = new THREE.Mesh(new THREE.SphereGeometry(2, 16, 16, 0, Math.PI*2, 0, Math.PI/2), tajMat);
+            dome.position.y = 3;
+            tajGroup.add(dome);
+            for(let x of [-3, 3]) for(let z of [-3, 3]) {
+                const tower = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 5), tajMat);
+                tower.position.set(x, 2.5, z);
+                tajGroup.add(tower);
+            }
+            placeObject(tajGroup, findLandPosition(), 2.0); 
+            // 7. Great Wall
+            const wallStart = findLandPosition();
+            const wallGroup = new THREE.Group();
+            const gwMat = new THREE.MeshStandardMaterial({ color: 0x555555 });
+            const tangent = new THREE.Vector3().crossVectors(wallStart.normal, new THREE.Vector3(0,1,0)).normalize();
+            if (tangent.lengthSq() === 0) tangent.set(1,0,0);
+            let currentPos = wallStart.pos.clone();
+            let currentNormal = wallStart.normal.clone();
+            for(let i=0; i<150; i++) {
+                const right = new THREE.Vector3().crossVectors(currentNormal, tangent).normalize();
+                const wave = Math.sin(i * 0.15) * 0.5; 
+                const step = tangent.clone().multiplyScalar(0.6).add(right.multiplyScalar(wave * 0.2));
+                step.normalize().multiplyScalar(0.6); 
+                currentPos.add(step);
+                const surfaceNormal = currentPos.clone().normalize();
+                raycaster.set(surfaceNormal.clone().multiplyScalar(CONFIG.planetRadius + 50), surfaceNormal.clone().negate());
+                const intersects = raycaster.intersectObject(planet);
+                if (intersects.length > 0) {
+                    currentPos.copy(intersects[0].point);
+                    currentNormal.copy(surfaceNormal);
+                    tangent.copy(step).projectOnPlane(currentNormal).normalize();
+                } else {
+                    currentPos = surfaceNormal.multiplyScalar(CONFIG.planetRadius);
+                }
+                const wallSeg = new THREE.Mesh(new THREE.BoxGeometry(0.5, 2, 0.8), gwMat);
+                wallSeg.position.copy(currentPos).add(currentNormal.clone().multiplyScalar(1.0)); 
+                wallSeg.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), currentNormal);
+                wallSeg.lookAt(currentPos.clone().add(currentNormal).add(tangent));
+                if (i % 15 === 0) {
+                     const tower = new THREE.Mesh(new THREE.BoxGeometry(1.5, 3.5, 1.5), gwMat);
+                     tower.position.copy(currentPos).add(currentNormal.clone().multiplyScalar(1.5));
+                     tower.quaternion.copy(wallSeg.quaternion);
+                     wallGroup.add(tower);
+                } else {
+                    wallGroup.add(wallSeg);
+                }
+            }
+            scene.add(wallGroup);
+        }
+
+        function createVegetation(positions, count) {
+            const treeCount = 1500; 
+            const treeGeo = new THREE.ConeGeometry(0.5, 2, 5);
+            treeGeo.translate(0, 1, 0);
+            const treeMat = new THREE.MeshStandardMaterial({ color: 0x228833 });
+            const trees = new THREE.InstancedMesh(treeGeo, treeMat, treeCount);
+            const dummy = new THREE.Object3D();
+            const _position = new THREE.Vector3();
+            const _normal = new THREE.Vector3();
+            const _up = new THREE.Vector3(0, 1, 0);
+            let added = 0;
+            for (let i = 0; i < count; i += 8) { 
+                if (added >= treeCount) break;
+                _position.fromBufferAttribute(positions, i);
+                const dist = _position.length();
+                if (dist > CONFIG.waterLevel + 0.5 && dist < CONFIG.planetRadius + 12) {
+                    if (Math.random() > 0.92) {
+                        dummy.position.copy(_position);
+                        _normal.copy(_position).normalize();
+                        const quaternion = new THREE.Quaternion().setFromUnitVectors(_up, _normal);
+                        dummy.setRotationFromQuaternion(quaternion);
+                        const s = 1 + Math.random() * 1.5;
+                        dummy.scale.set(s, s, s);
+                        dummy.updateMatrix();
+                        trees.setMatrixAt(added++, dummy.matrix);
+                    }
+                }
+            }
+            trees.receiveShadow = true;
+            trees.castShadow = true;
+            scene.add(trees);
+        }
+
+        function createCelestialOrbits() {
+             const AU_SCALE = 300; 
+            for (let n = -1; n < CONFIG.orbitCount; n++) {
+                let distanceAU = (n === -1) ? 0.4 : 0.4 + 0.3 * Math.pow(2, n);
+                const radius = distanceAU * AU_SCALE + CONFIG.planetRadius;
+                const orbitGeo = new THREE.RingGeometry(radius, radius + 0.5, 64);
+                const orbitMat = new THREE.MeshBasicMaterial({ color: 0x4deeea, side: THREE.DoubleSide, transparent: true, opacity: 0.3 });
+                const orbit = new THREE.Mesh(orbitGeo, orbitMat);
+                orbit.rotation.x = Math.PI / 2 + (Math.random() - 0.5) * 0.2;
+                orbit.rotation.y += (Math.random() - 0.5) * 0.2;
+                scene.add(orbit);
+                const planetGeo = new THREE.SphereGeometry(10 + Math.random() * 20, 16, 16);
+                const planetMat = new THREE.MeshStandardMaterial({ color: Math.random() * 0xffffff });
+                const pMesh = new THREE.Mesh(planetGeo, planetMat);
+                const theta = Math.random() * Math.PI * 2;
+                pMesh.position.set(Math.cos(theta) * radius, 0, Math.sin(theta) * radius);
+                orbit.add(pMesh);
+                pMesh.rotation.x = -Math.PI / 2;
+            }
+        }
+
+        function onKey(event, pressed) {
+            const key = event.key.toLowerCase();
+            if (keys.hasOwnProperty(key)) keys[key] = pressed;
+            if (event.code === 'Space') keys.space = pressed;
+            if (event.key === 'Shift') keys.shift = pressed;
+        }
+
+        function onMouseMove(event) {
+            targetMouseX -= event.movementX * 0.0015;
+            targetMouseY -= event.movementY * 0.0015;
+            
+            targetMouseY = Math.max(-0.1, Math.min(1.3, targetMouseY));
+        }
+
+        function onMouseWheel(event) {
+            event.preventDefault();
+            const delta = event.deltaY * 0.02;
+            targetCamDist += delta;
+            targetCamDist = Math.max(CONFIG.minCamDist, Math.min(CONFIG.maxCamDist, targetCamDist));
+        }
+
+        function animate() {
+            if(isGameOver) return; 
+
+            requestAnimationFrame(animate);
+            const dt = Math.min(clock.getDelta(), 0.1);
+            if (mixer) mixer.update(dt);
+            
+            updateEnemies(dt);
+
+            if (player && planet) {
+                updatePlayerPhysics(dt);
+                updateCamera();
+                updateAnimationState(); 
+                // [新增] 实时更新 HUD
+                updateHUD();
+            }
+            if (atmosphere) {
+                atmosphere.material.uniforms.viewVector.value = camera.position;
+            }
+            renderer.render(scene, camera);
+        }
+
+        // [新增] HUD 更新逻辑
+        function updateHUD() {
+            // [Fix] Add guard clause for undefined player
+            if (!player) return;
+
+            camera.updateMatrixWorld();
+            projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+            frustum.setFromProjectionMatrix(projScreenMatrix);
+
+            let visibleEnemyCount = 0;
+            let minDistance = Infinity;
+
+            if (enemies && enemies.length > 0) {
+                enemies.forEach(enemy => {
+                    if (enemy.mesh) {
+                        // 视野检测
+                        if (frustum.containsPoint(enemy.mesh.position)) {
+                            visibleEnemyCount++;
+                        }
+                        // 距离检测
+                        const dist = player.position.distanceTo(enemy.mesh.position);
+                        if (dist < minDistance) {
+                            minDistance = dist;
+                        }
+                    }
+                });
+            }
+
+            const altitude = (player.position.length() - CONFIG.planetRadius).toFixed(1);
+            const nearestStr = minDistance === Infinity ? "安全" : minDistance.toFixed(1) + "米";
+            
+            // 动态样式
+            const countClass = visibleEnemyCount > 0 ? "danger" : "safe";
+            const distClass = minDistance < 15 ? "danger" : "safe";
+
+            debugInfo.innerHTML = `
+                <div style="font-size:14px; margin-bottom:5px;">PLANET STATUS</div>
+                高度: <span class="hud-value">${altitude}</span> <br>
+                视野内敌人: <span class="hud-value ${countClass}">${visibleEnemyCount}</span> <br>
+                最近威胁: <span class="hud-value ${distClass}">${nearestStr}</span>
+            `;
+        }
+
+        // ... (updateEnemies, updatePlayerPhysics, updateCamera 等保持不变) ...
+        // 为了确保代码完整性，这里列出 updatePlayerPhysics
+        
+        function updateEnemies(dt) {
+            if(!player) return;
+            enemies.forEach(enemy => {
+                if(enemy.mixer) enemy.mixer.update(dt);
+                const distToPlayer = enemy.mesh.position.distanceTo(player.position);
+                if (enemy.state === 'idle') {
+                    if (distToPlayer < CONFIG.enemyAggroRadius) {
+                        enemy.state = 'chase';
+                        if(enemy.action) enemy.action.timeScale = 1.0; 
+                    }
+                } else if (enemy.state === 'chase') {
+                    if (distToPlayer > CONFIG.enemyDeaggroRadius) {
+                        enemy.state = 'idle';
+                        enemy.wanderTarget = null; 
+                        if(enemy.action) enemy.action.timeScale = 0.5;
+                    }
+                }
+                let targetPos;
+                let currentSpeed = enemy.speed;
+                if (enemy.state === 'chase') {
+                    targetPos = player.position.clone();
+                } else {
+                    currentSpeed = enemy.speed * 0.5; 
+                    if (!enemy.wanderTarget || enemy.mesh.position.distanceTo(enemy.wanderTarget) < 2.0) {
+                        const randomOffset = new THREE.Vector3(Math.random()-0.5, Math.random()-0.5, Math.random()-0.5).normalize().multiplyScalar(CONFIG.enemyWanderRadius);
+                        const roughTarget = enemy.spawnPos.clone().add(randomOffset).normalize().multiplyScalar(CONFIG.planetRadius);
+                        raycaster.set(roughTarget.clone().multiplyScalar(1.2), roughTarget.clone().negate());
+                        const hits = raycaster.intersectObject(planet);
+                        if (hits.length > 0) enemy.wanderTarget = hits[0].point;
+                        else enemy.wanderTarget = enemy.spawnPos.clone(); 
+                    }
+                    targetPos = enemy.wanderTarget;
+                }
+                const enemyPos = enemy.mesh.position.clone();
+                const norm = enemyPos.clone().normalize();
+                let dir = targetPos.clone().sub(enemyPos).normalize();
+                dir.sub(norm.clone().multiplyScalar(dir.dot(norm))).normalize();
+                if (enemy.state === 'chase' || enemy.mesh.position.distanceTo(targetPos) > 0.5) {
+                    const moveAmount = dir.multiplyScalar(currentSpeed * dt);
+                    enemy.mesh.position.add(moveAmount);
+                }
+                const surfaceNormal = enemy.mesh.position.clone().normalize();
+                raycaster.set(surfaceNormal.clone().multiplyScalar(CONFIG.planetRadius + 50), surfaceNormal.clone().negate());
+                const intersects = raycaster.intersectObject(planet);
+                if(intersects.length > 0) {
+                    const hit = intersects[0].point;
+                    enemy.mesh.position.copy(hit);
+                    enemy.mesh.position.add(surfaceNormal.clone().multiplyScalar(enemy.heightOffset));
+                }
+                const dummy = new THREE.Object3D();
+                dummy.position.copy(enemy.mesh.position);
+                dummy.up.copy(surfaceNormal);
+                dummy.lookAt(targetPos);
+                enemy.mesh.quaternion.slerp(dummy.quaternion, 0.1);
+                if(distToPlayer < CONFIG.collisionDist) gameOver();
+            });
+        }
+
+        function gameOver() {
+            isGameOver = true;
+            document.getElementById('game-over-screen').style.display = 'flex';
+        }
+
+        function updateAnimationState() {
+            if (!activeAction) return;
+            const isMoving = keys.w || keys.s || keys.a || keys.d;
+            const targetAction = isMoving && actions['Run'] ? actions['Run'] : actions['Idle'];
+            if (activeAction !== targetAction) {
+                activeAction.fadeOut(0.2);
+                targetAction.reset().fadeIn(0.2).play();
+                activeAction = targetAction;
+            }
+        }
+
+        function updatePlayerPhysics(dt) {
+            const playerPos = player.position.clone();
+            const planetCenter = new THREE.Vector3(0, 0, 0);
+            const upVec = playerPos.clone().sub(planetCenter).normalize();
+            
+            const speed = keys.shift ? CONFIG.moveSpeed * 2 : CONFIG.moveSpeed;
+            const moveDir = new THREE.Vector3(0, 0, 0);
+            if (keys.w) moveDir.z -= 1;
+            if (keys.s) moveDir.z += 1;
+            if (keys.a) moveDir.x -= 1;
+            if (keys.d) moveDir.x += 1;
+
+            const camLocalPos = camera.position.clone().sub(player.position).normalize();
+            const camForwardProj = camLocalPos.projectOnPlane(upVec).normalize().negate(); 
+            const camRightProj = new THREE.Vector3().crossVectors(camForwardProj, upVec).normalize();
+
+            const intendedMove = new THREE.Vector3()
+                .addScaledVector(camForwardProj, -moveDir.z)
+                .addScaledVector(camRightProj, moveDir.x);   
+            
+            if (intendedMove.lengthSq() > 0) {
+                intendedMove.normalize();
+                player.position.add(intendedMove.multiplyScalar(speed * dt));
+                
+                const dummy = new THREE.Object3D();
+                dummy.position.copy(player.position);
+                dummy.up.copy(upVec);
+                dummy.lookAt(player.position.clone().add(intendedMove));
+                
+                player.quaternion.slerp(dummy.quaternion, 0.15);
+            } else {
+                const currentUp = new THREE.Vector3(0, 1, 0).applyQuaternion(player.quaternion);
+                const alignQuat = new THREE.Quaternion().setFromUnitVectors(currentUp, upVec);
+                player.quaternion.premultiply(alignQuat);
+            }
+
+            verticalVelocity -= CONFIG.gravity * dt;
+            player.position.add(upVec.clone().multiplyScalar(verticalVelocity * dt));
+
+            const highAltitude = CONFIG.planetRadius + 100;
+            const rayOrigin = upVec.clone().multiplyScalar(highAltitude);
+            const rayDir = upVec.clone().negate();
+            
+            raycaster.set(rayOrigin, rayDir);
+            const intersects = raycaster.intersectObject(planet);
+
+            if (intersects.length > 0) {
+                const groundPoint = intersects[0].point;
+                const groundRadius = groundPoint.length();
+                const playerRadius = player.position.length();
+                const playerHeight = CONFIG.playerHeightOffset; 
+
+                const targetPlayerRadius = groundRadius + playerHeight;
+
+                if (playerRadius <= targetPlayerRadius) {
+                    if (verticalVelocity < 0) verticalVelocity = 0;
+                    isGrounded = true;
+                    // 直接吸附，移除lerp
+                    player.position.setLength(targetPlayerRadius); 
+
+                    if (keys.space) {
+                        verticalVelocity = CONFIG.jumpForce;
+                        isGrounded = false;
+                        player.position.add(upVec.clone().multiplyScalar(0.5));
+                    }
+                } else {
+                    isGrounded = false;
+                }
+            } else {
+                isGrounded = false;
+            }
+        }
+
+        function updateCamera() {
+            const dampingFactor = 0.08; 
+            currentMouseX = THREE.MathUtils.lerp(currentMouseX, targetMouseX, dampingFactor);
+            currentMouseY = THREE.MathUtils.lerp(currentMouseY, targetMouseY, dampingFactor);
+            currentCamDist = THREE.MathUtils.lerp(currentCamDist, targetCamDist, 0.1);
+
+            const playerPos = player.position;
+            const planetCenter = new THREE.Vector3(0,0,0);
+            const upVec = playerPos.clone().sub(planetCenter).normalize();
+
+            const oldUp = new THREE.Vector3(0, 1, 0).applyQuaternion(cameraRefQuat);
+            const tiltQuat = new THREE.Quaternion().setFromUnitVectors(oldUp, upVec);
+            cameraRefQuat.premultiply(tiltQuat);
+            
+            camera.up.copy(upVec);
+
+            const radius = currentCamDist;
+            const localOffset = new THREE.Vector3(0, 0, radius);
+            localOffset.applyAxisAngle(new THREE.Vector3(1, 0, 0), currentMouseY); 
+            localOffset.applyAxisAngle(new THREE.Vector3(0, 1, 0), currentMouseX * Math.PI * 2); 
+
+            localOffset.applyQuaternion(cameraRefQuat);
+            
+            const finalCamPos = playerPos.clone().add(localOffset);
+
+            const distToCenter = finalCamPos.length();
+            const minHeight = CONFIG.planetRadius + 5.0; // 提高最低高度阈值
+            if (distToCenter < minHeight) {
+                finalCamPos.setLength(minHeight);
+            }
+
+            camera.position.lerp(finalCamPos, 0.15); 
+            
+            camera.lookAt(player.position.clone().add(upVec.multiplyScalar(CONFIG.lookAtOffset)));
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+</html>
